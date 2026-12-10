@@ -13,7 +13,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-
+/**
+ * Runs one RunningTotals implementation many times from many threads
+ * and counts the runs whose totals differ from the one-thread baseline.
+ *
+ * Usage: LostUpdateExperiment unsafe|sync|atomic runs threads rowsPerFile
+ */
 public final class LostUpdateExperiment {
     static final YearMonth MONTH = YearMonth.of(2026, 9);
 
@@ -55,14 +60,21 @@ public final class LostUpdateExperiment {
                 + " lowest rows " + lowestRows + " of " + expected.rows());
     }
 
-  
+    /** A fresh totals object for each run. */
     static RunningTotals create(String impl) {
         if (impl.equals("unsafe")) {
             return new UnsafeRunningTotals();
         }
+        if (impl.equals("sync")) {
+            return new SynchronizedRunningTotals();
+        }
+        if (impl.equals("atomic")) {
+            return new AtomicRunningTotals();
+        }
         throw new IllegalArgumentException("unknown: " + impl);
     }
 
+    /** Generates the month once and parses every file into a list. */
     public static List<List<SaleTransaction>> loadFiles(int rowsPerFile)
             throws Exception {
         Path dataDir = Path.of("data", "rows-" + rowsPerFile);
@@ -79,6 +91,7 @@ public final class LostUpdateExperiment {
                 try {
                     rows.add(parser.parse(lines.get(i)));
                 } catch (InvalidRowException e) {
+                    // invalid rows are not part of the totals
                 }
             }
             files.add(rows);
@@ -86,6 +99,7 @@ public final class LostUpdateExperiment {
         return files;
     }
 
+    /** With one thread even the unsafe version is correct. */
     public static RunningTotals baseline(List<List<SaleTransaction>> files) {
         RunningTotals totals = new UnsafeRunningTotals();
         for (List<SaleTransaction> file : files) {
@@ -94,6 +108,7 @@ public final class LostUpdateExperiment {
         return totals;
     }
 
+    /** One task per file. Returns false if the tasks hang. */
     public static boolean runOnce(RunningTotals totals,
             List<List<SaleTransaction>> files, int threads)
             throws InterruptedException {

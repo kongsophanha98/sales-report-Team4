@@ -5,6 +5,7 @@ import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.Map;
 
+/** BROKEN on purpose: correct with one thread, wrong with many. */
 public final class UnsafeRunningTotals implements RunningTotals {
     private long rows;
     private BigDecimal revenue = BigDecimal.ZERO;
