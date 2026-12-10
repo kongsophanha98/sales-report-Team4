@@ -1,30 +1,41 @@
-# Lab 05 — Concurrency Fixes & Timing Notes
+# Lab-05 Tasks 2 & 3: Concurrency Fixes and Timing
 
-## Environment
-* **CPU:** 13th Gen Intel(R) Core(TM) i5-13420H
-* **Cores:** 12
-* **Dataset:** 2026-09, owsPerFile=2000 (ows=179977)
+CPU: Intel(R) Core(TM) Ultra 9 275HX, 24 cores (24 logical processors)
 
-## Task 2: SynchronizedRunningTotals & Failure Modes
-* **Why synchronized (this) works:** Every mutation (ows++, evenue = revenue.add(r), yCategory.merge(...)) and every reader (ows(), evenue(), evenueByCategory()) acquires the monitor lock on the same SynchronizedRunningTotals instance, giving mutual exclusion and a happens-before edge across threads.
-* **Keeping 	.revenue() outside synchronized:** 	 is local/immutable per transaction and does not touch shared fields on 	his, so computing  = t.revenue() outside the lock shortens the critical section without risking data races.
-* **Why synchronized (new Object()) fails:** Allocating 
-ew Object() on each dd call creates a brand-new lock object every time, so concurrent threads do not block each other and still race on ows, evenue, and yCategory.
-* **Why olatile on ows and evenue is not enough:** olatile guarantees visibility and ordering of single reads/writes, but ows++ (read-modify-write) and evenue = revenue.add(r) are compound actions that still lose updates under concurrent threads, and HashMap is not thread-safe.
+## Task 2: `SynchronizedRunningTotals`
 
-## Task 3: AtomicRunningTotals & Contention
-* **Why getOrDefault + put fails on ConcurrentHashMap:** Even though individual ConcurrentHashMap calls are atomic, getOrDefault followed by put is a two-step check-then-act sequence; two threads can read the same prior category total and overwrite one another's addition. yCategory.merge(t.category(), r, BigDecimal::add) performs the lookup and update atomically for that key.
-* **Timing results (1 warm-up + 5 measured runs, median in ms):**
+- **Experiment 1 — Wrong lock (`synchronized (new Object())`):**
+  - Result (20 runs, 8 threads, 50 rows/file): **20 wrong of 20**, lowest rows **1160 of 4500**.
+  - Reason: Each call to `add` creates a brand-new `Object` monitor, so every thread locks a different object and mutual exclusion never happens; threads still race on `rows`, `revenue`, and `byCategory`.
+- **Experiment 2 — `volatile` on `rows` and `revenue` (no lock):**
+  - Result (20 runs, 8 threads, 50 rows/file): **20 wrong of 20**, lowest rows **1965 of 4500**.
+  - Reason: `volatile` only guarantees visibility and ordering of single reads and writes, not atomicity of compound read-modify-write actions like `rows++` or `revenue = revenue.add(r)` (and `HashMap` is not thread-safe).
+- **Why `t.revenue()` is computed before the `synchronized` block:**
+  - `t` is an immutable `SaleTransaction` and `t.revenue()` does not read or write any shared field of `this`, so computing it outside the `synchronized (this)` block keeps the critical section shorter and reduces lock hold time without risking a data race.
 
-| impl | threads | median ms | all runs |
-| --- | ---: | ---: | --- |
-| sync | 1 | 18 | [16, 18, 18, 19, 27] |
-| sync | 2 | 39 | [26, 38, 39, 53, 72] |
-| sync | 4 | 58 | [41, 55, 58, 67, 69] |
-| sync | 8 | 37 | [36, 36, 37, 41, 51] |
-| tomic | 1 | 29 | [18, 26, 29, 30, 31] |
-| tomic | 2 | 52 | [42, 50, 52, 66, 70] |
-| tomic | 4 | 38 | [37, 37, 38, 39, 48] |
-| tomic | 8 | *pending* | *paste atomic 8 output here* |
+## Task 3: `AtomicRunningTotals` and Timing
 
-* **Why adding threads does not give linear speedup:** All worker threads update the same shared RunningTotals object (synchronized lock contention on 	his, or CAS retries on AtomicReference<BigDecimal> and bucket contention/coordination in LongAdder and ConcurrentHashMap), plus thread scheduling and BigDecimal allocation overhead.
+- **Why `getOrDefault` + `put` on `ConcurrentHashMap` still loses updates:**
+  - Result (20 runs, 8 threads, 50 rows/file): **20 wrong of 20**, even though `rows=4500` and `revenue=47043.42` were right.
+  - Sample run vs. baseline:
+    - Actual `byCategory`: `{Beverages=4285.87, Electronics=14618.13, Grocery=8962.24, Household=5437.02, Personal Care=9985.35, Stationery=3574.82}`
+    - Expected `byCategory`: `{Beverages=4318.67, Electronics=14656.23, Grocery=9010.30, Household=5449.62, Personal Care=10020.18, Stationery=3588.42}`
+  - Reason: Although `getOrDefault` and `put` are individually thread-safe on `ConcurrentHashMap`, calling them as two separate operations is a non-atomic check-then-act sequence; two threads can read the same old category sum and overwrite each other's update. Replacing both lines with `byCategory.merge(t.category(), r, BigDecimal::add)` performs the lookup and addition atomically per key (0 wrong of 20).
+
+### Timing results (`TotalsTiming 2000`: 179,977 rows, 1 warm-up + 5 measured runs, median in ms)
+
+CPU: Intel(R) Core(TM) Ultra 9 275HX, 24 cores (24 logical processors)
+
+| impl | threads | median ms | all runs (ms) |
+|---|---:|---:|---|
+| sync | 1 | 19 | [18, 18, 19, 20, 20] |
+| sync | 2 | 34 | [26, 31, 34, 35, 46] |
+| sync | 4 | 32 | [30, 30, 32, 32, 33] |
+| sync | 8 | 31 | [30, 30, 31, 31, 31] |
+| atomic | 1 | 19 | [18, 18, 19, 19, 34] |
+| atomic | 2 | 30 | [25, 29, 30, 33, 34] |
+| atomic | 4 | 39 | [38, 39, 39, 40, 40] |
+| atomic | 8 | 53 | [50, 51, 53, 54, 54] |
+
+- **Do more threads make these totals faster? Why or why not?**
+  - No — 1 thread (19 ms) is the fastest for both `sync` and `atomic`, and adding threads slows both down (up to 31–34 ms for `sync` and 53 ms for `atomic`). Because every single row updates the exact same shared variables, there is heavy **contention**: threads either block waiting on the single `this` monitor lock in `SynchronizedRunningTotals` or repeatedly fail and retry compare-and-swap (CAS) loops on `AtomicReference<BigDecimal>` and shared category keys in `AtomicRunningTotals`, spending more time fighting over cache lines than doing useful work.
